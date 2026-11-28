@@ -33,6 +33,29 @@ def test_user_data_path(monkeypatch, tmp_path):
     assert not data_directory().exists()
 
 
+def test_refresh_calls_keeps_selected_task_or_clears_actions(application, tmp_path):
+    window = create_window(tmp_path / "calls.sqlite3")
+    page = window.calls_page
+    for name in ("Первый", "Второй", "Третий"):
+        car = window.records.save_vehicle({"make": name})
+        page.service.save_plan(car, {"months": 6, "title": name, "baseline_date": "2026-01-31"})
+    page.filter.setCurrentIndex(page.filter.findData("all"))
+    page.table.selectRow(1)
+    selected_id = page.selected_task()["id"]
+    page.service.record_call(page.rows[0]["id"], "contacted")
+    page.refresh()
+    assert page.selected_task()["id"] == selected_id
+    page.service.record_call(selected_id, "contacted")
+    page.refresh()
+    assert len(page.rows) == 1 and page.selected_task() is None
+    assert not page.appointment_button.isEnabled()
+    page.refresh()
+    assert not page.open_button.isEnabled()
+    page.table.selectRow(0)
+    assert page.appointment_button.isEnabled()
+    window.close()
+
+
 def test_appearance_switch_persists_for_the_same_database(application, tmp_path):
     path = tmp_path / "test.sqlite3"
     window = create_window(path)

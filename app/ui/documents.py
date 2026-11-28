@@ -345,6 +345,7 @@ class DocumentDialog(SafeDialog):
     def switch_history(self, index):
         if self.busy:
             return
+        self.commit_item_editor()
         target = self.history.itemData(index)
         revision = self.history.itemData(index, Qt.ItemDataRole.UserRole + 1) or 0
         if self.state() != self.original:
@@ -386,6 +387,7 @@ class DocumentDialog(SafeDialog):
         )
 
     def reject(self):
+        self.commit_item_editor()
         if self.state() != self.original:
             choice = self.unsaved_choice()
             if choice == QMessageBox.StandardButton.Cancel:

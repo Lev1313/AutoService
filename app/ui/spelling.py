@@ -138,6 +138,7 @@ class SpellMarks(QObject):
             menu.insertAction(first, action)
 
         def ignore():
+            cursor.setKeepPositionOnInsert(True)
             self.ignored.append((cursor, word))
             self.refresh()
 

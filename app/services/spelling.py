@@ -84,7 +84,7 @@ TERMS = frozenset(
 def words(text):
     for token in TOKENS.finditer(text):
         # В составном русском слове проверяем каждую часть. Коды пропускаем целиком.
-        if re.fullmatch(r"[а-яёА-ЯЁ]+(?:[-‐‑][а-яёА-ЯЁ]+)*", token[0]):
+        if re.fullmatch(r"[а-яёА-ЯЁ]+(?:[-/‐‑][а-яёА-ЯЁ]+)*", token[0]):
             for word in RUSSIAN.finditer(token[0]):
                 if 2 <= len(word[0]) <= 48:
                     yield token.start() + word.start(), word[0]

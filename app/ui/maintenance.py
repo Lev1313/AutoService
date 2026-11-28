@@ -1,6 +1,6 @@
 """Настраиваемое ТО и список звонков без автоматического распознавания заметок."""
 
-from PySide6.QtCore import QDate, QDateTime, QLocale, Qt, Signal
+from PySide6.QtCore import QDate, QDateTime, QLocale, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QPalette, QTextCharFormat
 from PySide6.QtWidgets import (
     QCalendarWidget,
@@ -446,6 +446,8 @@ class CallsPage(QWidget):
         )
         layout.addWidget(self.empty)
         self.marked_dates = set()
+        self.rows = []
+        self.displayed_view = None
         self.view_mode.currentIndexChanged.connect(self.change_view)
         self.calendar.selectionChanged.connect(self.refresh)
         self.refresh()
@@ -463,6 +465,10 @@ class CallsPage(QWidget):
     def refresh(self):
         try:
             key = self.filter.currentData()
+            previous = self.selected_task()
+            view = (key, self.view_mode.currentData())
+            if view[1] == "calendar":
+                view += (self.calendar.selectedDate().toJulianDay(),)
             today = QDate.currentDate().toString("yyyy-MM-dd")
             rows = self.service.tasks(include_handled=(key == "handled"))
 
@@ -516,34 +522,45 @@ class CallsPage(QWidget):
                 else "По выбранной дате или фильтру звонков нет. Проверьте «Все открытые» "
                 "и «Уточнить срок». Правила ТО задаются в карточке автомобиля."
             )
-            self.table.setRowCount(len(self.rows))
-            for index, task in enumerate(self.rows):
-                for column, value in enumerate(
-                    (
-                        formatted_date(task["due_date"]),
-                        " ".join(filter(None, (task["make"], task["model"], task["plate"]))),
-                        f"{task['contact_name'] or 'Без контакта'} · "
-                        f"{task['phone'] or 'нет телефона'}",
-                        task["title"],
-                    )
-                ):
-                    self.table.setItem(index, column, QTableWidgetItem(value))
-            self.open_button.setEnabled(bool(self.rows))
-            self.result_button.setEnabled(bool(self.rows))
-            self.appointment_button.setEnabled(bool(self.rows))
+            selected_row = 0 if self.rows and view != self.displayed_view else -1
+            with QSignalBlocker(self.table):
+                self.table.setRowCount(len(self.rows))
+                for index, task in enumerate(self.rows):
+                    if previous and task["id"] == previous["id"]:
+                        selected_row = index
+                    for column, value in enumerate(
+                        (
+                            formatted_date(task["due_date"]),
+                            " ".join(filter(None, (task["make"], task["model"], task["plate"]))),
+                            f"{task['contact_name'] or 'Без контакта'} · "
+                            f"{task['phone'] or 'нет телефона'}",
+                            task["title"],
+                        )
+                    ):
+                        self.table.setItem(index, column, QTableWidgetItem(value))
+                self.table.setCurrentCell(-1, -1)
+                self.table.clearSelection()
+                if selected_row >= 0:
+                    self.table.selectRow(selected_row)
+            self.displayed_view = view
             self.details.setVisible(bool(self.rows))
-            self.details.clear()
-            if self.rows:
-                self.table.selectRow(0)
-                self.describe()
+            self.describe()
         except ERRORS as error:
             QMessageBox.warning(self, "Не удалось обновить список", str(error))
 
+    def selected_task(self):
+        selected = self.table.selectionModel().selectedRows()
+        if selected and 0 <= selected[0].row() < len(self.rows):
+            return self.rows[selected[0].row()]
+        return None
+
     def describe(self):
-        index = self.table.currentRow()
-        if not 0 <= index < len(getattr(self, "rows", [])):
+        task = self.selected_task()
+        for button in (self.open_button, self.result_button, self.appointment_button):
+            button.setEnabled(task is not None)
+        if task is None:
+            self.details.clear()
             return
-        task = self.rows[index]
         attempts = self.service.attempts(task["id"])
         titles = {
             "contacted": "Связались",
@@ -570,20 +587,16 @@ class CallsPage(QWidget):
     def open_car(self):
         from app.ui.vehicles import open_vehicle_card
 
-        row = self.table.currentRow()
-        if 0 <= row < len(self.rows):
-            return open_vehicle_card(self.records, self.rows[row]["vehicle_id"], self)
+        task = self.selected_task()
+        if task is not None:
+            return open_vehicle_card(self.records, task["vehicle_id"], self)
 
     def result(self):
-        row = self.table.currentRow()
-        if (
-            0 <= row < len(self.rows)
-            and CallResultDialog(self.service, self.rows[row], self).exec()
-        ):
+        task = self.selected_task()
+        if task is not None and CallResultDialog(self.service, task, self).exec():
             self.refresh()
 
     def schedule_appointment(self):
-        row = self.table.currentRow()
-        if 0 <= row < len(self.rows):
-            task = self.rows[row]
+        task = self.selected_task()
+        if task is not None:
             self.appointment_requested.emit(task["vehicle_id"], task["title"])

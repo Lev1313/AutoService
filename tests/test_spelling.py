@@ -1,6 +1,7 @@
+import pytest
 from PySide6.QtCore import QSize, QTimer
-from PySide6.QtGui import QContextMenuEvent
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtGui import QContextMenuEvent, QTextCursor
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
 from test_service_sheet import setup_repair
 
 from app.services.spelling import dictionary_job, read_words
@@ -61,6 +62,46 @@ def test_marks_on_sheet_are_only_an_overlay(application, tmp_path):
     assert dialog.description.toPlainText() == "Замена потшипника"
     assert dialog.save(close=False)
     assert records.repairs(car)[0]["description"] == "Замена потшипника"
+    dialog.accept()
+
+
+def test_ignore_survives_typing_and_slash_checks_each_word(application, tmp_path):
+    dictionary_job().result(timeout=60)
+    field = SpellField(tmp_path, "🔧 АБ/123 мехтестик")
+    choose(field.spelling, field.document().find("мехтестик").selectionStart() + 1, "Пропустить")
+    field.moveCursor(QTextCursor.MoveOperation.End)
+    field.insertPlainText(" потшипник/сальник, осмотр/потшипника")
+    field.spelling.refresh()
+    assert [mark.cursor.selectedText() for mark in field.extraSelections()] == [
+        "потшипник",
+        "потшипника",
+    ]
+    field.close()
+
+
+@pytest.mark.parametrize("switch_document", [False, True])
+def test_dirty_item_title_is_guarded(application, tmp_path, monkeypatch, switch_document):
+    records, service, _, repair = setup_repair(tmp_path)
+    issued = service.create(repair, layout="receipt")
+    dialog = DocumentDialog(records, repair)
+    dialog.show()
+    application.processEvents()
+    dialog.new_receipt()
+    dialog.add_item("part")
+    editor = dialog.focusWidget()
+    editor.setPlainText("Замена подшипника")
+    choices = iter([QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Save])
+    monkeypatch.setattr(dialog, "unsaved_choice", lambda: next(choices))
+    for _ in range(2):
+        if switch_document:
+            dialog.history.setCurrentIndex(dialog.history.findData(issued["id"]))
+        else:
+            dialog.close()
+        if service.draft(repair):
+            break
+        assert dialog.isVisible() and dialog.current_document is None
+        assert dialog.item_rows("part")[0]["title"] == "Замена подшипника"
+    assert service.draft(repair)["items"][0]["title"] == "Замена подшипника"
     dialog.accept()
 
 
