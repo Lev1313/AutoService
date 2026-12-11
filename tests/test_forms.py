@@ -4,7 +4,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QDialog, QMessageBox
 
 from app.bootstrap import create_window
-from app.database.connection import initialize_database
+from app.database.connection import connect, initialize_database
+from app.services.documents import Documents
 from app.services.records import Records
 from app.ui.vehicles import RepairDialog, VehicleCard, VehicleDialog
 
@@ -92,7 +93,14 @@ def test_invalid_input_keeps_form_and_duplicate_requires_confirmation(
     records.save_vehicle({"plate": "ТЕСТ"})
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
-    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.No)
+
+    def decline(prompt):
+        assert prompt.text() == "Создать отдельную карточку автомобиля?"
+        assert "госномер тест" in prompt.informativeText()
+        assert prompt.defaultButton().text() == "Нет"
+        prompt.defaultButton().click()
+
+    monkeypatch.setattr(QMessageBox, "exec", decline)
     vehicle = VehicleDialog(records)
     vehicle.show()
     vehicle.fields["plate"].setText("ДРУГОЙ")
@@ -107,6 +115,53 @@ def test_invalid_input_keeps_form_and_duplicate_requires_confirmation(
     assert len(records.vehicles()) == 1
     assert warnings
     close_clean(vehicle)
+
+
+def test_edit_with_existing_matches_keeps_vehicle_and_history(application, records, monkeypatch):
+    values = {"plate": "А123ВС00", "vin": "TESTVIN1", "contact_name": "А", "phone": "000-111"}
+    car = records.save_vehicle(values)
+    other = records.save_vehicle(values | {"make": "Учебная", "vin": "TESTVIN2"})
+    with connect(records.path) as connection:
+        connection.execute("UPDATE vehicles SET archived=1 WHERE id=?", (other,))
+    repair = records.save_repair(car, {"visit_date": "2026-11-10", "description": "Осмотр"})
+    documents = Documents(records.path)
+    document = documents.create(repair)
+    history = documents.history(repair)
+
+    monkeypatch.setattr(QMessageBox, "exec", lambda *_: pytest.fail("Лишнее предупреждение"))
+    editor = VehicleDialog(records, car)
+    editor.notes.setPlainText("Новые сведения")
+    editor.fields["plate"].setText("A123BC00")
+    editor.save()
+    assert editor.result() == QDialog.DialogCode.Accepted
+    assert records.vehicle(car)["notes"] == "Новые сведения"
+    assert len(records.contacts()) == 2
+
+    decisions = iter(("Нет", "Да"))
+
+    def decide(prompt):
+        assert prompt.text() == "Сохранить изменения в этой карточке автомобиля?"
+        details = prompt.informativeText()
+        assert f"Карточка №{other}" in details and "в архиве" in details
+        assert "VIN TESTVIN2" in details and "госномер" not in details
+        assert "телефон" not in details
+        assert prompt.defaultButton() == prompt.escapeButton()
+        choice = next(decisions)
+        next(button for button in prompt.buttons() if button.text() == choice).click()
+
+    monkeypatch.setattr(QMessageBox, "exec", decide)
+    editor = VehicleDialog(records, car)
+    editor.fields["vin"].setText("testvin2")
+    editor.save()
+    assert records.vehicle(car)["vin"] == "TESTVIN1"
+    editor.save()
+    assert editor.result() == QDialog.DialogCode.Accepted and editor.vehicle_id == car
+    reopened = Records(records.path)
+    assert reopened.vehicle(car)["vin"] == "TESTVIN2"
+    assert [row["id"] for row in reopened.vehicles()] == [car]
+    assert [row["id"] for row in reopened.repairs(car)] == [repair]
+    assert documents.history(repair) == history
+    assert documents.get(document["id"])["payload"] == document["payload"]
 
 
 def test_ctrl_f_and_ctrl_s(application, records):
@@ -128,6 +183,33 @@ def test_ctrl_f_and_ctrl_s(application, records):
     assert editor.result() == QDialog.DialogCode.Accepted
     assert records.repairs(car)[0]["description"] == "Сохранено клавиатурой"
     window.close()
+
+
+def test_repair_vin_uses_current_card_for_new_and_saved_repair(application, records):
+    car = records.save_vehicle({"plate": "ТЕСТ", "vin": "WVWTEST0000000001"})
+    editor = RepairDialog(records, car)
+    assert editor.vin.isReadOnly()
+    editor.vin.selectAll()
+    assert editor.vin.selectedText() == "WVWTEST0000000001"
+    editor.copy_vin_button.click()
+    assert application.clipboard().text() == editor.vin.text()
+    assert editor.copy_vin_button.text() == "VIN скопирован"
+    assert editor.state() == editor.original
+    editor.description.setPlainText("Осмотр")
+    editor.save()
+    repair = records.repairs(car)[0]
+    records.save_vehicle({"plate": "ТЕСТ", "vin": "WVWTEST0000000002"}, car)
+    reopened = RepairDialog(records, car, repair)
+    reopened.copy_vin_button.click()
+    assert application.clipboard().text() == "WVWTEST0000000002"
+    reopened.done(0)
+    records.save_vehicle({"plate": "ТЕСТ"}, car)
+    missing = RepairDialog(records, car, repair)
+    assert not missing.vin.text() and missing.vin.placeholderText() == "Не указан"
+    assert not missing.copy_vin_button.isEnabled()
+    missing.copy_vin_button.click()
+    assert application.clipboard().text() == "WVWTEST0000000002"
+    missing.done(0)
 
 
 def test_enter_saves_repair_without_completing_it(application, records):

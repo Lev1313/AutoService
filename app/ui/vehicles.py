@@ -2,10 +2,11 @@
 
 import sqlite3
 
-from PySide6.QtCore import QDate, QModelIndex, QStringListModel, Qt, Signal
+from PySide6.QtCore import QDate, QModelIndex, QStringListModel, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QCompleter,
@@ -31,6 +32,7 @@ from app.services.records import (
     RepairFieldConflict,
     RestoreMileageConflict,
     amount_text,
+    identity_key,
     mileage_text,
     parse_amount,
     search_key,
@@ -305,6 +307,60 @@ class VehicleDialog(SafeDialog):
             "contact_id": self.contacts.currentData(),
         }
 
+    def confirm_matches(self, values):
+        previous = self.saved_vehicle or {}
+        changed = {
+            field: values[field]
+            for field in ("plate", "vin")
+            if identity_key(values[field]) != identity_key(previous.get(field, ""))
+        }
+        lines = []
+        labels = {"plate": "госномер", "vin": "VIN"}
+        for vehicle, fields in self.records.matching_vehicles(
+            changed.get("plate", ""), changed.get("vin", ""), self.vehicle_id
+        ):
+            matches = ", ".join(f"{labels[key]} {vehicle[key]}" for key in fields)
+            archive = " (в архиве)" if vehicle["archived"] else ""
+            lines.append(
+                f"Карточка №{vehicle['id']} · {vehicle_label(vehicle)}{archive} — {matches}"
+            )
+
+        phone = values["phone"].strip()
+        if search_key(phone):
+            contact_id = values["contact_id"]
+            selected = self.records.contact(contact_id) if contact_id is not None else {}
+            if (values["contact_name"].strip(), phone) != (
+                selected.get("name"),
+                selected.get("phone"),
+            ):
+                for contact in self.records.contact_duplicates("", phone):
+                    lines.append(
+                        f"Клиент №{contact['id']} · {contact['name']} — телефон {contact['phone']}"
+                    )
+        if not lines:
+            return True
+
+        prompt = QMessageBox(self)
+        prompt.setIcon(QMessageBox.Icon.Question)
+        prompt.setWindowTitle("Возможное совпадение")
+        prompt.setTextFormat(Qt.TextFormat.PlainText)
+        prompt.setText(
+            "Сохранить изменения в этой карточке автомобиля?"
+            if self.vehicle_id is not None
+            else "Создать отдельную карточку автомобиля?"
+        )
+        summary = lines[:3]
+        if len(lines) > 3:
+            summary.append(f"Ещё совпадений: {len(lines) - 3}")
+            prompt.setDetailedText("\n".join(lines))
+        prompt.setInformativeText("\n".join(summary))
+        yes = prompt.addButton("Да", QMessageBox.ButtonRole.YesRole)
+        no = prompt.addButton("Нет", QMessageBox.ButtonRole.NoRole)
+        prompt.setDefaultButton(no)
+        prompt.setEscapeButton(no)
+        prompt.exec()
+        return prompt.clickedButton() == yes
+
     def save(self):
         try:
             if (
@@ -319,31 +375,8 @@ class VehicleDialog(SafeDialog):
             if year and (not year.isascii() or not year.isdigit()):
                 raise ValueError("Год выпуска должен быть целым числом.")
             values["year"] = int(year) if year else None
-            duplicates = self.records.duplicates(values["plate"], values["vin"], self.vehicle_id)
-            phone_matches = [
-                contact
-                for contact in self.contact_rows
-                if search_key(values["phone"])
-                and search_key(contact["phone"]) == search_key(values["phone"])
-                and contact["id"] != values["contact_id"]
-            ]
-            if duplicates or phone_matches:
-                text = (
-                    "В базе уже есть совпадение госномера или VIN. Создать отдельную запись?"
-                    if duplicates
-                    else "Такой телефон уже есть у другого контакта. Сохранить отдельный контакт?"
-                )
-                if (
-                    QMessageBox.question(
-                        self,
-                        "Возможное совпадение",
-                        text,
-                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                        QMessageBox.StandardButton.No,
-                    )
-                    != QMessageBox.StandardButton.Yes
-                ):
-                    return
+            if not self.confirm_matches(values):
+                return
             self.vehicle_id = self.records.save_vehicle(values, self.vehicle_id)
         except ERRORS as error:
             QMessageBox.warning(self, "Не удалось сохранить автомобиль", str(error))
@@ -362,7 +395,8 @@ class RepairDialog(SafeDialog):
         self.vehicle_id = vehicle_id
         self.repair = repair or {}
         self.appointment = appointment
-        identity = vehicle_label(records.vehicle(vehicle_id)) or "Автомобиль"
+        vehicle = records.vehicle(vehicle_id)
+        identity = vehicle_label(vehicle) or "Автомобиль"
         self.setWindowTitle(f"Ремонт · {identity}")
         self.resize(740, 610)
         self.setMinimumSize(550, 450)
@@ -370,10 +404,30 @@ class RepairDialog(SafeDialog):
         heading = plain_label(identity)
         heading.setObjectName("repairTitle")
         layout.addWidget(heading)
+        vin_row = QHBoxLayout()
+        vin_row.addWidget(plain_label("VIN"))
+        self.vin = QLineEdit(vehicle["vin"])
+        self.vin.setReadOnly(True)
+        self.vin.setAccessibleName("VIN автомобиля")
+        self.vin.setPlaceholderText("Не указан")
+        self.vin.setMaximumWidth(260)
+        vin_row.addWidget(self.vin)
+        self.copy_vin_button = QPushButton("Копировать")
+        self.copy_vin_button.setAccessibleName("Копировать VIN")
+        self.copy_vin_button.setAutoDefault(False)
+        self.copy_vin_button.setEnabled(bool(self.vin.text()))
+        self.copy_vin_button.clicked.connect(self.copy_vin)
+        vin_row.addWidget(self.copy_vin_button)
+        vin_row.addStretch()
+        layout.addLayout(vin_row)
+        self.copy_notice_timer = QTimer(self)
+        self.copy_notice_timer.setSingleShot(True)
+        self.copy_notice_timer.timeout.connect(lambda: self.copy_vin_button.setText("Копировать"))
         if appointment and appointment["reason"]:
             layout.addWidget(plain_label(f"Причина визита: {appointment['reason']}"))
         form = QFormLayout()
         self.visit_date = QDateEdit(QDate.currentDate())
+        self.visit_date.setFocus()
         self.visit_date.setCalendarPopup(True)
         self.visit_date.setDisplayFormat("dd.MM.yyyy")
         if self.repair.get("visit_date"):
@@ -449,6 +503,11 @@ class RepairDialog(SafeDialog):
         self.finish_button.setVisible(not self.repair.get("completed", False))
         layout.addLayout(row)
         self.prepare_guard()
+
+    def copy_vin(self):
+        QApplication.clipboard().setText(self.vin.text())
+        self.copy_vin_button.setText("VIN скопирован")
+        self.copy_notice_timer.start(1800)
 
     def suggest_recommendations(self):
         if not self.repair and not self.recommendations.document().isModified():

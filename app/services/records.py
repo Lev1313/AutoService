@@ -244,16 +244,21 @@ class Records:
             raise ValueError("Автомобиль не найден.")
         return dict(row)
 
+    def matching_vehicles(self, plate: str, vin: str, exclude_id: int | None = None):
+        keys = {"plate": identity_key(plate), "vin": identity_key(vin)}
+        if not any(keys.values()):
+            return []
+        matches = []
+        for vehicle in self.vehicles() + self.vehicles(archived=True):
+            if vehicle["id"] == exclude_id:
+                continue
+            fields = [k for k, key in keys.items() if key and key == identity_key(vehicle[k])]
+            if fields:
+                matches.append((vehicle, fields))
+        return matches
+
     def duplicates(self, plate: str, vin: str, exclude_id: int | None = None):
-        return [
-            vehicle
-            for vehicle in self.vehicles() + self.vehicles(archived=True)
-            if vehicle["id"] != exclude_id
-            and (
-                (identity_key(plate) and identity_key(plate) == identity_key(vehicle["plate"]))
-                or (identity_key(vin) and identity_key(vin) == identity_key(vehicle["vin"]))
-            )
-        ]
+        return [vehicle for vehicle, _ in self.matching_vehicles(plate, vin, exclude_id)]
 
     def save_vehicle(self, values: dict, vehicle_id: int | None = None) -> int:
         fields = ("make", "model", "plate", "vin", "notes")
