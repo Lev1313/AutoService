@@ -75,12 +75,52 @@ def test_shared_contact_does_not_merge_vehicles_or_change_other_car(records):
     assert records.vehicle(second)["contact_id"] != contact
 
 
+def test_vehicle_roundtrip_preserves_null_or_selected_contact(records):
+    car = records.save_vehicle({"model": "Демо"})
+    records.save_vehicle(records.vehicle(car) | {"year": 2020}, car)
+    assert records.contacts() == []
+    contact = records.save_contact({"name": "Учебный клиент", "phone": "000"})
+    other = records.save_vehicle({"model": "Пример", "contact_id": contact})
+    assert records.vehicle(other)["contact_id"] == contact
+    assert records.vehicle(other)["phone"] == "000"
+    records.save_vehicle(records.vehicle(other) | {"contact_name": "", "phone": ""}, other)
+    assert records.vehicle(other)["contact_id"] is None
+    assert len(records.contacts()) == 1
+
+
 def test_duplicates_warn_without_merging(records):
     first = records.save_vehicle({"plate": "А 123 ВВ 10"})
     assert records.duplicates("a123bb10", "")[0]["id"] == first
     assert records.duplicates("А123ВВ10", "", first) == []
     records.save_vehicle({"plate": "А123ВВ10"})
     assert len(records.vehicles()) == 2
+
+
+@pytest.mark.parametrize("query", ["A123BC77", "а123вс77", "тест A123BC77", "BИН01"])
+def test_vehicle_and_unfinished_search_match_duplicate_keys(records, query):
+    car = records.save_vehicle({"make": "Тест", "plate": "а 123 вс 77", "vin": "ВИН01"})
+    repair = records.save_repair(car, {"visit_date": "2026-01-01"})
+    assert records.duplicates("A123BC77", "")[0]["id"] == car
+    assert [row["id"] for row in records.vehicles(query)] == [car]
+    assert [row["id"] for row in records.unfinished_repairs(query)] == [repair]
+
+
+@pytest.mark.parametrize(
+    ("stored", "query"),
+    [
+        ("+7 (000) 123-45-67", "80001234567"),
+        ("8 000 1234567", "+7 (000) 123-45-67"),
+    ],
+)
+def test_phone_search_and_duplicates_preserve_display(records, stored, query):
+    car = records.save_vehicle({"model": "Пример", "phone": stored})
+    contact = records.vehicle(car)["contact_id"]
+    records.save_contact({"name": "Без машины", "phone": "8000"})
+    assert [row["id"] for row in records.contact_duplicates("", query)] == [contact]
+    assert [row["phone"] for row in records.find_contacts(query)] == [stored]
+    assert [row["id"] for row in records.vehicles(query)] == [car]
+    assert not records.contact_duplicates("", "7000")
+    assert sorted(row["vehicle_count"] for row in records.find_contacts()) == [0, 1]
 
 
 @pytest.mark.parametrize(("text", "expected"), [("", None), ("0", 0), ("1 500,50", 150050)])

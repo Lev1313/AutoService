@@ -16,9 +16,10 @@ def application():
 
     instance = create_application([])
     yield instance
-    # Удаляем оставшиеся Qt-объекты до уничтожения QApplication на Windows.
+    # Меню и выпадающие списки тоже top-level. Их уничтожают владельцы в Qt.
     for widget in instance.topLevelWidgets():
-        widget.deleteLater()
+        if widget.parent() is None and type(widget).__module__.startswith("app."):
+            widget.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     instance.processEvents()
     gc.collect()

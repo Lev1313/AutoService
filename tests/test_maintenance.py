@@ -56,6 +56,68 @@ def test_forecast_time_and_no_duplicate_tasks(data):
         assert tasks[0]["plan_id"] == plan
 
 
+def test_call_keeps_first_confirmed_threshold_date(data):
+    records, service, car = data
+    service.save_plan(
+        car,
+        plan_values(months=None, distance_km=10000, baseline_km=60000, baseline_date="2026-01-01"),
+    )
+    records.save_repair(car, {"visit_date": "2026-02-01", "km": 70000})
+    task = service.tasks(date(2026, 2, 1))[0]
+    assert task["due_date"] == "2026-01-25"
+    records.save_repair(car, {"visit_date": "2026-03-01", "km": 72000})
+    assert service.tasks(date(2026, 3, 1))[0]["due_date"] == task["due_date"]
+
+
+@pytest.mark.parametrize("completion", [False, True])
+def test_task_failure_rolls_back_whole_maintenance_action(data, completion):
+    records, service, car = data
+    if completion:
+        plan = service.save_plan(car, plan_values())
+    with connect(records.path) as db:
+        db.execute("""CREATE TRIGGER fail_task BEFORE INSERT ON call_tasks
+                    BEGIN SELECT RAISE(ABORT, 'task failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="task failure"):
+        if completion:
+            service.record_completion(plan, "2026-02-01", 100)
+        else:
+            service.save_plan(car, plan_values())
+    with connect(records.path) as db:
+        assert db.execute("SELECT count(*) FROM maintenance_plans").fetchone()[0] == int(completion)
+        assert db.execute("SELECT count(*) FROM maintenance_events").fetchone()[0] == 0
+        assert db.execute("SELECT count(*) FROM odometer_readings").fetchone()[0] == 0
+        if completion:
+            assert tuple(db.execute("SELECT cycle_no,status FROM call_tasks").fetchone()) == (
+                1,
+                "open",
+            )
+            assert db.execute("SELECT cycle_no FROM maintenance_plans").fetchone()[0] == 1
+
+
+def test_reopening_calendar_does_not_overwrite_unchanged_task(data):
+    records, service, car = data
+    service.save_plan(car, plan_values())
+    first = service.tasks()
+    with connect(records.path) as db:
+        db.execute("""CREATE TRIGGER reject_update BEFORE UPDATE ON call_tasks
+                    BEGIN SELECT RAISE(ABORT, 'unnecessary write'); END""")
+    assert Maintenance(records.path).tasks() == first
+
+
+def test_plan_validates_all_pasted_digits(application, data, monkeypatch):
+    _, service, car = data
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    dialog = PlanDialog(service, car)
+    dialog.fields["title"].setText("Учебный план")
+    dialog.fields["months"].setText("000001999")
+    dialog.save()
+    assert warnings and not service.plans()
+    dialog.fields["months"].setText("00000199")
+    dialog.save()
+    assert service.plans()[0]["months"] == 199
+
+
 def test_unknown_baseline_stays_unknown(data):
     _, service, car = data
     service.save_plan(car, plan_values(baseline_date=None))

@@ -40,21 +40,22 @@ class PlanDialog(SafeDialog):
         )
         form = QFormLayout()
         self.fields = {}
-        for name, title, maximum in (
-            ("title", "Название работы", 200),
-            ("months", "Интервал, месяцев", 6),
-            ("distance_km", "Интервал, км", 12),
-            ("lead_days", "Позвонить заранее, дней", 6),
-            ("annual_km", "Оценка владельца, км/год", 12),
-            ("baseline_km", "Пробег последнего ТО", 12),
+        for name, title in (
+            ("title", "Название работы"),
+            ("months", "Интервал, месяцев"),
+            ("distance_km", "Интервал, км"),
+            ("lead_days", "Позвонить заранее, дней"),
+            ("annual_km", "Оценка владельца, км/год"),
+            ("baseline_km", "Пробег последнего ТО"),
         ):
             widget = QLineEdit()
-            widget.setMaxLength(maximum)
             widget.setAccessibleName(title)
             value = self.plan.get(name)
             widget.setText(str(value) if value is not None else "")
             if name != "title":
                 widget.setPlaceholderText("Необязательно")
+            else:
+                widget.setMaxLength(200)
             self.fields[name] = widget
             form.addRow(title, widget)
         self.known_date = QCheckBox("Дата последнего ТО известна")
@@ -102,6 +103,8 @@ class PlanDialog(SafeDialog):
         }
 
     def save(self):
+        if self.result() == QDialog.DialogCode.Accepted:
+            return
         try:
             values = self.state()
             for key in self.fields:
@@ -139,7 +142,6 @@ class CompletionDialog(SafeDialog):
         self.performed_on.setDisplayFormat("dd.MM.yyyy")
         form.addRow("Дата выполнения", self.performed_on)
         self.km = QLineEdit()
-        self.km.setMaxLength(12)
         self.km.setPlaceholderText("Необязательно")
         form.addRow("Пробег, км", self.km)
         self.reading_note = plain_label("")
@@ -351,6 +353,8 @@ class CallResultDialog(SafeDialog):
         }
 
     def save(self):
+        if self.result() == QDialog.DialogCode.Accepted:
+            return
         try:
             value = self.state()
             self.service.record_call(

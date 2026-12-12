@@ -36,7 +36,7 @@ from app.services.records import (
     search_key,
 )
 from app.ui.spelling import SpellField
-from app.ui.theme import STATUS_TONE, StatusDelegate
+from app.ui.theme import STATUS_TONE, StatusDelegate, resize_for_screen, scrollable
 from app.ui.work_windows import work_windows
 
 ERRORS = (ValueError, OSError, sqlite3.Error)
@@ -51,6 +51,13 @@ def plain_label(text: str) -> QLabel:
     result.setTextFormat(Qt.TextFormat.PlainText)
     result.setWordWrap(True)
     return result
+
+
+def set_stored_text(field: QLineEdit, text: str):
+    # QLineEdit по умолчанию отбрасывает хвост после 32767 единиц UTF-16.
+    if len(text) * 2 > field.maxLength():
+        field.setMaxLength(max(field.maxLength(), len(text.encode("utf-16-le")) // 2))
+    field.setText(text)
 
 
 def primary_button(text: str) -> QPushButton:
@@ -196,7 +203,6 @@ class VehicleDialog(SafeDialog):
         ):
             field = QLineEdit()
             field.setAccessibleName(title)
-            field.setMaxLength(200 if key != "year" else 4)
             self.fields[key] = field
             form.addRow(title, field)
         self.contacts = QComboBox()
@@ -210,7 +216,6 @@ class VehicleDialog(SafeDialog):
         form.addRow("Выбрать клиента", self.contacts)
         for key, title in (("contact_name", "Клиент"), ("phone", "Телефон")):
             self.fields[key] = QLineEdit()
-            self.fields[key].setMaxLength(200)
             form.addRow(title, self.fields[key])
         self.notes = QPlainTextEdit()
         self.notes.setMaximumHeight(100)
@@ -221,7 +226,7 @@ class VehicleDialog(SafeDialog):
             index = self.contacts.findData(vehicle["contact_id"])
             self.contacts.setCurrentIndex(max(0, index))
             for key, field in self.fields.items():
-                field.setText(str(vehicle[key]) if vehicle[key] is not None else "")
+                set_stored_text(field, str(vehicle[key]) if vehicle[key] is not None else "")
             self.notes.setPlainText(vehicle["notes"])
         elif contact_id is not None:
             row = self.contacts.findData(contact_id)
@@ -296,8 +301,8 @@ class VehicleDialog(SafeDialog):
     def choose_contact(self):
         selected = self.contacts.currentData()
         contact = next((row for row in self.contact_rows if row["id"] == selected), {})
-        self.fields["contact_name"].setText(contact.get("name", ""))
-        self.fields["phone"].setText(contact.get("phone", ""))
+        set_stored_text(self.fields["contact_name"], contact.get("name", ""))
+        set_stored_text(self.fields["phone"], contact.get("phone", ""))
 
     def state(self):
         return {key: field.text() for key, field in self.fields.items()} | {
@@ -316,17 +321,22 @@ class VehicleDialog(SafeDialog):
                 )
             values = self.state()
             year = values["year"].strip()
-            if year and (not year.isascii() or not year.isdigit()):
+            if year and (len(year) != 4 or not year.isascii() or not year.isdigit()):
                 raise ValueError("Год выпуска должен быть целым числом.")
             values["year"] = int(year) if year else None
+            for key in ("make", "model", "plate", "vin", "contact_name", "phone"):
+                if len(values[key]) > 200 and values[key] != self.original[key]:
+                    if key in ("contact_name", "phone") and values["contact_id"] is not None:
+                        contact = self.records.contact(values["contact_id"])
+                        if values[key] == contact["name" if key == "contact_name" else "phone"]:
+                            continue
+                    raise ValueError("В каждом поле, кроме описания, допустимо до 200 символов.")
             duplicates = self.records.duplicates(values["plate"], values["vin"], self.vehicle_id)
-            phone_matches = [
-                contact
-                for contact in self.contact_rows
+            phone_matches = (
+                self.records.contact_duplicates("", values["phone"], values["contact_id"])
                 if search_key(values["phone"])
-                and search_key(contact["phone"]) == search_key(values["phone"])
-                and contact["id"] != values["contact_id"]
-            ]
+                else []
+            )
             if duplicates or phone_matches:
                 text = (
                     "В базе уже есть совпадение госномера или VIN. Создать отдельную запись?"
@@ -364,8 +374,8 @@ class RepairDialog(SafeDialog):
         self.appointment = appointment
         identity = vehicle_label(records.vehicle(vehicle_id)) or "Автомобиль"
         self.setWindowTitle(f"Ремонт · {identity}")
-        self.resize(740, 610)
         self.setMinimumSize(550, 450)
+        resize_for_screen(self, 740, 610)
         layout = QVBoxLayout(self)
         heading = plain_label(identity)
         heading.setObjectName("repairTitle")
@@ -386,7 +396,6 @@ class RepairDialog(SafeDialog):
         self.visit_date.setEnabled(self.date_known.isChecked())
         form.addRow(self.date_known)
         self.mileage = QLineEdit()
-        self.mileage.setMaxLength(12)
         self.mileage.setAccessibleName("Пробег, км")
         self.mileage.setPlaceholderText(
             "" if self.repair.get("completed") else "Обязателен при завершении ремонта"
@@ -406,7 +415,6 @@ class RepairDialog(SafeDialog):
         self.mileage_verified.setVisible(self.review_mileage)
         form.addRow(self.mileage_verified)
         self.amount = QLineEdit(amount_text(self.repair.get("amount_kopecks")))
-        self.amount.setMaxLength(30)
         self.amount.setPlaceholderText("Пусто — неизвестно; 0 — бесплатно")
         form.addRow("Общая стоимость, ₽", self.amount)
         layout.addLayout(form)
@@ -637,15 +645,16 @@ class VehicleCard(QDialog):
         self.records = records
         self.vehicle_id = vehicle_id
         self._work_windows = workspace or work_windows(self)
-        self.resize(940, 700)
         self.setMinimumSize(650, 500)
+        resize_for_screen(self, 940, 700)
         layout = QVBoxLayout(self)
         self.heading = plain_label("")
         self.heading.setStyleSheet("font-size: 18pt; font-weight: 600")
         layout.addWidget(self.heading)
         self.summary = plain_label("")
         self.summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.summary)
+        self.summary_area = scrollable(self.summary)
+        layout.addWidget(self.summary_area)
         row = QHBoxLayout()
         self.edit_button = QPushButton("Изменить автомобиль")
         self.edit_button.clicked.connect(self.edit_vehicle)
@@ -736,6 +745,10 @@ class VehicleCard(QDialog):
             f"{vehicle['phone'] or 'нет телефона'}\n"
             f"VIN: {vehicle['vin'] or '—'} · Год: {vehicle['year'] or '—'}\n"
             f"{mileage}" + (f"\n{vehicle['notes']}" if vehicle["notes"] else "")
+        )
+        line_height = self.summary.fontMetrics().height()
+        self.summary_area.setFixedHeight(
+            min(6 * line_height, self.summary.heightForWidth(self.width() - 40))
         )
         self.rows = self.records.repairs(self.vehicle_id, self.show_deleted.isChecked())
         self.history.setRowCount(len(self.rows))
@@ -1109,8 +1122,14 @@ class VehiclesPage(QWidget):
     def import_txt(self):
         from app.ui.txt_import import ImportDialog
 
-        ImportDialog(self.records, self).exec()
+        dialog = ImportDialog(self.records, self)
+        dialog.exec()
         self.refresh()
+        workspace = work_windows(self)
+        for vehicle_id in dialog.imported_vehicle_ids:
+            card = workspace.find((VehicleCard, vehicle_id))
+            if card is not None:
+                card.refresh()
 
     def open_vehicle(self):
         row = self.table.currentRow()

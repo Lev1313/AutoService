@@ -8,9 +8,11 @@ from pathlib import Path
 from secrets import token_hex
 from shutil import copy2
 from tempfile import TemporaryDirectory
+from time import monotonic
 from uuid import uuid4
 
 SCHEMA_VERSION = 11
+BACKUP_LOCK_TIMEOUT = 5
 SCHEMA_V2 = (
     """CREATE TABLE contacts (id INTEGER PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '')""",
@@ -131,18 +133,51 @@ SCHEMA_V7 = (
 
 
 @contextmanager
-def connect(path: Path):
-    connection = sqlite3.connect(path, timeout=5)
+def connect(path: Path, *, initialize=False):
+    # Только инициализация при запуске может создавать новый файл.
+    mode = "rwc" if initialize else "rw"
+    connection = sqlite3.connect(
+        Path(path).resolve().as_uri() + f"?mode={mode}", uri=True, timeout=5
+    )
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
     try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        if not initialize:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            identity = connection.execute(
+                "SELECT value FROM app_metadata WHERE key='application'"
+            ).fetchone()
+            if not 1 <= version <= SCHEMA_VERSION or not identity or identity[0] != "AutoService":
+                raise sqlite3.DatabaseError("Формат базы изменился. Откройте программу заново.")
+            if version < SCHEMA_VERSION:
+                # До штатной миграции можно прочитать оригинал PDF, но нельзя писать.
+                connection.execute("PRAGMA query_only = ON")
         with connection:
             yield connection
     finally:
         connection.close()
 
 
-def backup_database(path: Path, destination: Path | None = None) -> Path:
+def copy_snapshot(source, target):
+    """SQLite backup повторяет BUSY и LOCKED даже после истечения timeout подключения."""
+    blocked_since = None
+
+    def check_lock(status, remaining, total):
+        nonlocal blocked_since
+        if status & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            blocked_since = None
+            return
+        if blocked_since is None:
+            blocked_since = monotonic()
+        if monotonic() - blocked_since >= BACKUP_LOCK_TIMEOUT:
+            raise sqlite3.OperationalError("База занята. Повторите операцию позже.")
+
+    source.backup(target, progress=check_lock, sleep=0.1)
+
+
+def backup_database(
+    path: Path, destination: Path | None = None, *, safety_only: bool = False
+) -> Path:
     """Снимок SQLite; существующие файлы не перезаписываются."""
     path = path.resolve()
     if not path.is_file():
@@ -158,12 +193,28 @@ def backup_database(path: Path, destination: Path | None = None) -> Path:
         pass
     try:
         with (
-            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source,
+            closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as source,
             closing(sqlite3.connect(destination)) as target,
         ):
-            source.backup(target)
+            copy_snapshot(source, target)
             if target.execute("PRAGMA integrity_check").fetchone() != ("ok",):
                 raise RuntimeError("Проверка резервной копии не пройдена.")
+            version = target.execute("PRAGMA user_version").fetchone()[0]
+            identity = target.execute(
+                "SELECT value FROM app_metadata WHERE key='application'"
+            ).fetchone()
+            if (
+                identity != ("AutoService",)
+                or not 1 <= version <= SCHEMA_VERSION
+                or (safety_only and version != SCHEMA_VERSION)
+            ):
+                raise ValueError("Неизвестная или более новая база. Данные не изменены.")
+            if version == SCHEMA_VERSION:
+                if safety_only:
+                    # До замены сохраняем и повреждённые вложения исходной базы.
+                    validate_tables(target)
+                else:
+                    validate_backup_content(target)
     except Exception:
         destination.unlink(missing_ok=True)
         raise
@@ -173,7 +224,7 @@ def backup_database(path: Path, destination: Path | None = None) -> Path:
 def initialize_database(path: Path) -> None:
     path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with connect(path) as connection:
+    with connect(path, initialize=True) as connection:
         connection.execute("BEGIN IMMEDIATE")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -264,7 +315,7 @@ def initialize_database(path: Path) -> None:
                              WHERE n.notes IS NOT NULL AND n.notes<>r.recommendations"""
                 if connection.execute(f"SELECT EXISTS({changed})").fetchone()[0]:
                     if version == SCHEMA_VERSION:
-                        backup_database(path)
+                        backup_database(path, safety_only=True)
                     connection.execute("""UPDATE repairs SET recommendations=n.notes
                         FROM recovered_notes n WHERE n.id=repairs.id AND n.notes IS NOT NULL
                         AND n.notes<>repairs.recommendations""")
@@ -286,7 +337,7 @@ def validate_tables(connection):
         "SELECT id, vehicle_id, contact_id, changed_at FROM vehicle_contacts",
         "SELECT id, vehicle_id, visit_date, description, recommendations, document_items, "
         "amount_kopecks, completed FROM repairs",
-        "SELECT id, vehicle_id, repair_id, recorded_on, km, source, verified "
+        "SELECT id, vehicle_id, repair_id, maintenance_event_id, recorded_on, km, source, verified "
         "FROM odometer_readings",
         "SELECT id, vehicle_id, title, months, distance_km, lead_days, annual_km, "
         "baseline_date, baseline_km, cycle_no, enabled FROM maintenance_plans",
@@ -343,6 +394,22 @@ def validate_backup_content(connection):
     validate_tables(connection)
     if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
         raise ValueError("В копии обнаружены повреждённые связи записей.")
+    # Внешние ключи проверяют существование записей, но не совпадение их машин.
+    mismatch = connection.execute(
+        """SELECT 1 FROM (
+            SELECT vehicle_id, repair_id FROM odometer_readings
+            UNION ALL SELECT vehicle_id, repair_id FROM appointments
+            UNION ALL SELECT vehicle_id, repair_id FROM import_fragments
+            UNION ALL SELECT p.vehicle_id, e.repair_id FROM maintenance_events e
+                      JOIN maintenance_plans p ON p.id=e.plan_id
+        ) link JOIN repairs r ON r.id=link.repair_id WHERE link.vehicle_id IS NOT r.vehicle_id
+        UNION ALL
+        SELECT 1 FROM odometer_readings o JOIN maintenance_events e ON e.id=o.maintenance_event_id
+        JOIN maintenance_plans p ON p.id=e.plan_id WHERE o.vehicle_id IS NOT p.vehicle_id
+        LIMIT 1"""
+    ).fetchone()
+    if mismatch:
+        raise ValueError("В копии связаны записи разных автомобилей. Проверьте источник.")
     for number, content, digest in connection.execute(
         """SELECT d.number, f.content, f.sha256 FROM documents d
         LEFT JOIN document_files f ON f.document_id = d.id ORDER BY d.id"""
@@ -381,7 +448,7 @@ def prepare_restore(path: Path, source_path: Path, prepared: Path) -> None:
             if identity != ("AutoService",) or not 1 <= version <= SCHEMA_VERSION:
                 raise ValueError("Нужна совместимая резервная копия AutoService.")
             with closing(sqlite3.connect(prepared)) as staged:
-                source.backup(staged)
+                copy_snapshot(source, staged)
         if version < SCHEMA_VERSION:
             initialize_database(prepared)
         with closing(sqlite3.connect(prepared)) as staged:
@@ -402,12 +469,12 @@ def restore_database(path: Path, source_path: Path) -> Path:
     with TemporaryDirectory(prefix="restore-preview-", dir=path.parent) as directory:
         prepared = Path(directory) / "prepared.sqlite3"
         prepare_restore(path, source_path, prepared)
-        safety_copy = backup_database(path)
+        safety_copy = backup_database(path, safety_only=True)
         with (
             closing(sqlite3.connect(prepared)) as source,
-            closing(sqlite3.connect(path, timeout=5)) as target,
+            closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0)) as target,
         ):
-            source.backup(target)
+            copy_snapshot(source, target)
     return safety_copy
 
 

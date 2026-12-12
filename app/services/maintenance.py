@@ -62,7 +62,7 @@ def forecast(plan: dict, readings: list[dict], today: date) -> tuple[str | None,
                 for previous, current in zip(relevant, relevant[1:], strict=False)
             )
             if consistent and latest_km >= threshold:
-                dates.append(latest_date)
+                dates.append(next(day for day, km in relevant if km >= threshold))
                 details.append("Порог достигнут по фактическому замеру")
             elif consistent:
                 rate = None
@@ -194,7 +194,7 @@ class Maintenance:
                     annual_km=?, baseline_date=?, baseline_km=?, enabled=? WHERE id=?""",
                     (*parameters, plan_id),
                 )
-        self.sync_tasks()
+            self._sync_tasks(connection, date.today())
         return plan_id
 
     def record_completion(
@@ -281,30 +281,35 @@ class Maintenance:
                 cycle_no=cycle_no+1 WHERE id=?""",
                 (performed_on, km, plan_id),
             )
-        self.sync_tasks()
+            self._sync_tasks(connection, date.today())
 
     def sync_tasks(self, today: date | None = None):
-        today = today or date.today()
         with connect(self.path) as connection:
-            plans = [dict(row) for row in connection.execute("SELECT * FROM maintenance_plans")]
-            for plan in plans:
-                readings = [
-                    dict(row)
-                    for row in connection.execute(
-                        "SELECT o.* FROM odometer_readings o "
-                        "LEFT JOIN repairs r ON r.id=o.repair_id "
-                        "WHERE o.vehicle_id=? AND r.deleted_at IS NULL "
-                        "ORDER BY o.recorded_on, o.id",
-                        (plan["vehicle_id"],),
-                    )
-                ]
-                calculated, details = forecast(plan, readings, today)
-                connection.execute(
-                    """INSERT INTO call_tasks(plan_id, cycle_no, calculated_date, details)
-                    VALUES (?, ?, ?, ?) ON CONFLICT(plan_id, cycle_no) DO UPDATE SET
-                    calculated_date=excluded.calculated_date, details=excluded.details""",
-                    (plan["id"], plan["cycle_no"], calculated, details),
-                )
+            self._sync_tasks(connection, today or date.today())
+
+    @staticmethod
+    def _sync_tasks(connection, today):
+        plans = connection.execute(
+            """SELECT p.*, t.calculated_date, t.details FROM maintenance_plans p
+            LEFT JOIN call_tasks t ON t.plan_id=p.id AND t.cycle_no=p.cycle_no"""
+        ).fetchall()
+        for plan in plans:
+            readings = connection.execute(
+                "SELECT o.* FROM odometer_readings o "
+                "LEFT JOIN repairs r ON r.id=o.repair_id "
+                "WHERE o.vehicle_id=? AND r.deleted_at IS NULL "
+                "ORDER BY o.recorded_on, o.id",
+                (plan["vehicle_id"],),
+            ).fetchall()
+            calculated, details = forecast(plan, readings, today)
+            if (calculated, details) == (plan["calculated_date"], plan["details"]):
+                continue
+            connection.execute(
+                """INSERT INTO call_tasks(plan_id, cycle_no, calculated_date, details)
+                VALUES (?, ?, ?, ?) ON CONFLICT(plan_id, cycle_no) DO UPDATE SET
+                calculated_date=excluded.calculated_date, details=excluded.details""",
+                (plan["id"], plan["cycle_no"], calculated, details),
+            )
 
     def tasks(self, today: date | None = None, include_handled=False):
         today = today or date.today()

@@ -23,15 +23,14 @@ from PySide6.QtWidgets import (
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
-    QWidget,
 )
 
 from app.services.maintenance import optional_integer
 from app.services.records import amount_text, parse_amount
 from app.services.txt_import import TxtImport
 from app.services.txt_parser import parse_date, split_fragment
-from app.ui.theme import set_primary
-from app.ui.vehicles import ERRORS, plain_label
+from app.ui.theme import ScrollableForm, resize_for_screen, scrollable, set_primary
+from app.ui.vehicles import ERRORS, plain_label, set_stored_text
 
 
 def report_text(report):
@@ -93,12 +92,12 @@ class ImportDialog(QDialog):
         super().__init__(parent)
         self.records, self.service = records, TxtImport(records.path)
         self.sources, self.entries, self.errors = [], [], []
+        self.imported_vehicle_ids = set()
         self.current = None
         self.busy = False
-        self.edited = False
         self.setWindowTitle("Импорт старых TXT")
-        self.resize(1250, 820)
-        self.setMinimumSize(950, 620)
+        self.setMinimumSize(950, 500)
+        resize_for_screen(self, 1250, 820)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         folder = QPushButton("Выбрать папку TXT")
@@ -131,7 +130,7 @@ class ImportDialog(QDialog):
         self.tree.currentItemChanged.connect(self.select_entry)
         split.addWidget(self.tree)
         self.tabs = QTabWidget()
-        review = QWidget()
+        self.review = review = ScrollableForm()
         right = QVBoxLayout(review)
         self.target = QComboBox()
         self.target.currentIndexChanged.connect(self.changed)
@@ -199,7 +198,7 @@ class ImportDialog(QDialog):
         separate.clicked.connect(self.split_current)
         confirm_row.addWidget(separate)
         right.addLayout(confirm_row)
-        self.tabs.addTab(review, "Проверка записи")
+        self.tabs.addTab(scrollable(review), "Проверка записи")
         self.original = QPlainTextEdit()
         self.original.setReadOnly(True)
         self.tabs.addTab(self.original, "Исходный фрагмент со строками")
@@ -291,6 +290,7 @@ class ImportDialog(QDialog):
             "values": values,
             "target": source.bound_vehicle_id or f"file:{source.digest}",
             "confirmed": False,
+            "edited": False,
             "allow_duplicate": False,
             "draft": {
                 key: str(values.get(key) or "")
@@ -369,7 +369,7 @@ class ImportDialog(QDialog):
             )
         self.target.setCurrentIndex(max(0, self.target.findData(entry["target"])))
         for key, field in self.fields.items():
-            field.setText(entry["draft"][key])
+            set_stored_text(field, entry["draft"][key])
         index = next(
             (
                 i
@@ -391,7 +391,7 @@ class ImportDialog(QDialog):
                 )
             )
         )
-        self.confirm_button.setEnabled(not entry["fragment"].imported)
+        self.review.setEnabled(not entry["fragment"].imported)
         self.busy = False
         self.update_vehicle_fields()
 
@@ -405,7 +405,7 @@ class ImportDialog(QDialog):
             return
         self.current["confirmed"] = False
         self.current["item"].setText(1, "Проверить")
-        self.edited = True
+        self.current["edited"] = True
         self.update_vehicle_fields()
         self.refresh_summary()
 
@@ -464,12 +464,10 @@ class ImportDialog(QDialog):
             return
         self.current["confirmed"] = True
         self.current["item"].setText(1, "Подтверждено")
-        self.edited = True
         self.refresh_summary()
 
     def confirm_ready(self):
         self.store_current()
-        count = 0
         for entry in self.entries:
             if (
                 entry["fragment"].imported
@@ -483,8 +481,6 @@ class ImportDialog(QDialog):
                 continue
             entry["confirmed"] = True
             entry["item"].setText(1, "Подтверждено")
-            count += 1
-        self.edited = self.edited or count > 0
         self.refresh_summary()
 
     def refresh_summary(self):
@@ -504,8 +500,7 @@ class ImportDialog(QDialog):
             return
         self.store_current()
         entry = self.current
-        initial = self.new_entry(entry["source"], entry["fragment"])["draft"]
-        if (entry["confirmed"] or entry["draft"] != initial) and QMessageBox.question(
+        if (entry["confirmed"] or entry["edited"]) and QMessageBox.question(
             self,
             "Заменить подготовленные правки?",
             "Разделение заново разберёт исходный текст этой записи. "
@@ -532,10 +527,10 @@ class ImportDialog(QDialog):
         split_fragment(source, index, line)
         old_index = self.entries.index(entry)
         self.entries[old_index : old_index + 1] = [
-            self.new_entry(source, fragment) for fragment in source.fragments[index : index + 2]
+            self.new_entry(source, fragment) | {"edited": True}
+            for fragment in source.fragments[index : index + 2]
         ]
         self.current = None
-        self.edited = True
         self.rebuild_tree()
 
     def reload_source(self):
@@ -599,18 +594,31 @@ class ImportDialog(QDialog):
             return
         finally:
             QApplication.restoreOverrideCursor()
+        self.imported_vehicle_ids.update(row["vehicle_id"] for row in result["imported"])
         for entry in selected:
             entry["fragment"].imported = True
             entry["confirmed"] = False
             entry["item"].setText(1, "Импортировано")
+        for entry in self.entries:
+            created = result.get("created_vehicles", {}).get(entry["target"])
+            if created and not entry["fragment"].imported:
+                vehicle_id, fields = created
+                if all(entry["draft"][key].strip() == value for key, value in fields.items()):
+                    entry["target"] = vehicle_id
+        if self.current is not None:
+            item = self.current["item"]
+            self.current = None
+            self.select_entry(item, None)
         self.report.setPlainText(report_text(result))
         self.tabs.setCurrentIndex(2)
-        self.edited = any(entry["confirmed"] for entry in self.entries)
         self.refresh_summary()
 
     def reject(self):
         if (
-            self.edited
+            any(
+                not entry["fragment"].imported and (entry["edited"] or entry["confirmed"])
+                for entry in self.entries
+            )
             and QMessageBox.question(
                 self,
                 "Закрыть предварительный просмотр?",

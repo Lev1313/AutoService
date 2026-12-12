@@ -4,7 +4,15 @@ from string import Template
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QApplication, QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QScrollArea,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QWidget,
+)
 
 THEME_KEY = "appearance/theme"
 COLORS = {
@@ -90,6 +98,26 @@ QPushButton#calendarVisit[inactive="true"] { background: $raised; color: $muted;
 QPushButton#calendarDate:hover, QPushButton#calendarVisit:hover,
 QPushButton#calendarDate:focus, QPushButton#calendarVisit:focus { border-color: $accent_edge; }
 """)
+
+
+def resize_for_screen(window, width, height):
+    # Оставляем место рамке и заголовку Windows в логических пикселях Qt.
+    area = window.screen().availableGeometry()
+    window.resize(min(width, area.width() - 16), min(height, area.height() - 48))
+
+
+class ScrollableForm(QWidget):
+    def heightForWidth(self, width):
+        # Сначала ужать свободное место в таблицах и лишь затем включить прокрутку.
+        return self.layout().minimumHeightForWidth(width)
+
+
+def scrollable(content):
+    area = QScrollArea()
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setWidgetResizable(True)
+    area.setWidget(content)
+    return area
 
 
 def theme_colors(theme):

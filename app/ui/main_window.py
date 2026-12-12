@@ -32,7 +32,7 @@ from app.ui.appointments import AppointmentsPage
 from app.ui.customers import CustomersPage
 from app.ui.help import HelpDialog
 from app.ui.maintenance import CallsPage
-from app.ui.theme import THEME_KEY, apply_theme
+from app.ui.theme import THEME_KEY, apply_theme, resize_for_screen
 from app.ui.vehicles import UnfinishedRepairsPage, VehiclesPage, primary_button
 from app.ui.work_windows import work_windows
 from app.version import VERSION
@@ -72,8 +72,8 @@ class MainWindow(QMainWindow):
     def __init__(self, db_path: Path) -> None:
         super().__init__()
         self.setWindowTitle("ФольцМастер — учёт автомобилей и ремонтов")
-        self.resize(1100, 720)
         self.setMinimumSize(800, 540)
+        resize_for_screen(self, 1100, 720)
         self.workspace = work_windows(self)
         self.db_path = db_path
         self.backup_preferences = QSettings(

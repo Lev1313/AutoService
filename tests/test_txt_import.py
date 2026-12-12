@@ -4,9 +4,9 @@ from copy import deepcopy
 from hashlib import sha256
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app.database.connection import (
     SCHEMA_V2,
@@ -23,7 +23,7 @@ from app.services.records import Records
 from app.services.txt_import import TxtImport
 from app.services.txt_parser import decode_text, read_source, split_fragment
 from app.ui.txt_import import ImportDialog, SourceDialog
-from app.ui.vehicles import RepairDialog
+from app.ui.vehicles import RepairDialog, VehiclesPage, open_vehicle_card
 
 TEXT = (
     "Марка: Тестовая\r\nМодель: Демо\r\nГосномер: А123ВВ10\r\n"
@@ -327,5 +327,101 @@ def test_import_dialog_requires_review_then_imports_without_touching_original(
     assert len(records.repairs(records.vehicles()[0]["id"])) == 2
     assert path.read_bytes() == original
     assert "Добавлено записей: 2" in dialog.report.toPlainText()
-    dialog.edited = False
+    dialog.reject()
+
+
+def test_partial_import_keeps_unsaved_visit_and_same_vehicle(application, data, monkeypatch):
+    records, _, path = data
+    questions, warnings = [], []
+
+    def answer(parent, title, *_):
+        questions.append(title)
+        if title.startswith("Закрыть"):
+            return QMessageBox.StandardButton.No
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    dialog = ImportDialog(records)
+    dialog.show()
+    dialog.add_paths([path])
+    first, second = dialog.entries
+    dialog.confirm_button.click()
+    dialog.tree.setCurrentItem(second["item"])
+    edited = "Проверка № 2 <Тест> & 'строка'\nЕщё одна строка"
+    dialog.description.setPlainText(edited)
+    dialog.import_button.click()
+    assert len(records.repairs(records.vehicles()[0]["id"])) == 1
+    assert not dialog.close()
+    assert questions[-1].startswith("Закрыть")
+    dialog.tabs.setCurrentIndex(0)
+    dialog.tree.setCurrentItem(first["item"])
+    assert not dialog.confirm_button.isEnabled()
+    dialog.tree.setCurrentItem(second["item"])
+    assert dialog.description.toPlainText() == edited
+    dialog.confirm_button.click()
+    assert dialog.import_button.isEnabled(), warnings
+    dialog.import_button.click()
+    assert dialog.close()
+    reopened = Records(records.path)
+    assert len(reopened.vehicles()) == 1
+    repairs = reopened.repairs(reopened.vehicles()[0]["id"])
+    assert len(repairs) == 2 and repairs[0]["description"] == edited
+    assert path.read_bytes() == TEXT.encode()
+    assert len(questions) == 3 and not warnings
+
+
+def test_partial_import_by_model_does_not_create_two_cars(application, data, monkeypatch):
+    records, _, path = data
+    path.write_text("Модель: Пример\n10.01.2026\nРабота\n20.03.2026\nОсмотр", encoding="utf-8")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    dialog = ImportDialog(records)
+    dialog.add_paths([path])
+    assert len(dialog.entries) == 2
+    for entry in dialog.entries:
+        dialog.tree.setCurrentItem(entry["item"])
+        dialog.confirm_current()
+        dialog.commit()
+    assert len(records.vehicles()) == 1
+    assert len(records.repairs(records.vehicles()[0]["id"])) == 2
+    dialog.reject()
+
+
+def test_import_updates_open_vehicle_card(application, data, monkeypatch):
+    records, _, path = data
+    car = records.save_vehicle({"model": "Демо"})
+    page = VehiclesPage(records)
+    card = open_vehicle_card(records, car, page)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_: None)
+
+    def import_visit():
+        dialog = QApplication.activeModalWidget()
+        dialog.add_paths([path])
+        dialog.target.setCurrentIndex(dialog.target.findData(car))
+        dialog.confirm_current()
+        dialog.commit()
+        dialog.reject()
+
+    try:
+        QTimer.singleShot(0, import_visit)
+        page.import_txt()
+        assert len(records.repairs(car)) == 1
+        assert card.rows == records.repairs(car)
+        assert card.history.rowCount() == 1
+    finally:
+        card.close()
+        page.close()
+
+
+def test_import_does_not_cut_a_field_at_qt_default_limit(application, data, monkeypatch):
+    records, _, path = data
+    title = "Т" * 40000 + "конец"
+    path.write_text(f"Модель: {title}\n10.01.2026\nОсмотр", encoding="utf-8")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    dialog = ImportDialog(records)
+    dialog.add_paths([path])
+    dialog.confirm_current()
+    dialog.commit()
+    assert records.vehicles()[0]["model"] == title
     dialog.reject()

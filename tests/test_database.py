@@ -1,9 +1,15 @@
 import sqlite3
+from contextlib import closing
 from hashlib import sha256
 
 import pytest
 
-from app.database.connection import SCHEMA_VERSION, initialize_database, restore_database
+from app.database.connection import (
+    SCHEMA_VERSION,
+    backup_database,
+    initialize_database,
+    restore_database,
+)
 
 
 def set_old_schema(connection, version):
@@ -183,3 +189,119 @@ def test_restore_rejects_missing_or_changed_attachments(tmp_path, statement, mes
     assert working.read_bytes() == original
     assert source.read_bytes() == original_copy
     assert not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        f"PRAGMA user_version={SCHEMA_VERSION + 1}",
+        "PRAGMA user_version=9",
+        "UPDATE app_metadata SET value='other' WHERE key='application'",
+        "ALTER TABLE appointments DROP COLUMN reason",
+    ],
+)
+def test_restore_never_overwrites_newer_or_unknown_target(tmp_path, statement):
+    target, source = tmp_path / "target.sqlite3", tmp_path / "old.sqlite3"
+    initialize_database(target)
+    initialize_database(source)
+    with closing(sqlite3.connect(target)) as db, db:
+        db.execute("INSERT INTO vehicles(plate) VALUES ('важно')")
+        db.execute(statement)
+    original = target.read_bytes()
+    with pytest.raises((ValueError, sqlite3.Error, RuntimeError)):
+        restore_database(target, source)
+    assert target.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "INSERT INTO repairs(vehicle_id) VALUES(404)",
+        "INSERT INTO documents VALUES (1,'КВ-1',1,'2026-01-01','simple','{}')",
+    ],
+)
+def test_manual_backup_rejects_unrestorable_data(tmp_path, invalid):
+    path, destination = tmp_path / "source.sqlite3", tmp_path / "backup.sqlite3"
+    initialize_database(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO vehicles(id,plate) VALUES(1,'тест')")
+        db.execute("INSERT INTO repairs(id,vehicle_id) VALUES(1,1)")
+        db.execute(invalid)
+    original = path.read_bytes()
+    with pytest.raises(ValueError):
+        backup_database(path, destination)
+    assert not destination.exists()
+    assert path.read_bytes() == original
+
+
+def test_locked_backup_stops_and_can_be_retried(tmp_path, monkeypatch):
+    import app.database.connection as storage
+
+    path, destination = tmp_path / "source.sqlite3", tmp_path / "backup.sqlite3"
+    initialize_database(path)
+    monkeypatch.setattr(storage, "BACKUP_LOCK_TIMEOUT", 0.1)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="занята"):
+            backup_database(path, destination)
+        assert not destination.exists()
+    assert backup_database(path, destination) == destination
+
+
+def test_missing_or_replaced_database_is_not_created_or_written(tmp_path):
+    from app.services.records import Records
+
+    path = tmp_path / "vanished.sqlite3"
+    records = Records(path)
+    with pytest.raises(sqlite3.OperationalError):
+        records.vehicles()
+    assert not path.exists()
+    initialize_database(path)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+    before = path.read_bytes()
+    with pytest.raises(sqlite3.DatabaseError):
+        records.save_vehicle({"make": "Пример"})
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TABLE document_copies")
+        db.execute("PRAGMA user_version=10")
+    before = path.read_bytes()
+    assert records.vehicles() == []
+    with pytest.raises(sqlite3.OperationalError):
+        records.save_vehicle({"make": "Пример"})
+    assert path.read_bytes() == before
+
+
+def test_restore_rejects_mileage_linked_to_another_vehicle(tmp_path):
+    target, source = tmp_path / "target.sqlite3", tmp_path / "copy.sqlite3"
+    initialize_database(target)
+    initialize_database(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("INSERT INTO vehicles(id,plate) VALUES(1,'тест1'),(2,'тест2')")
+        db.execute("INSERT INTO repairs(id,vehicle_id) VALUES(1,1)")
+        db.execute("""INSERT INTO odometer_readings(vehicle_id,repair_id,recorded_on,km)
+                    VALUES(2,1,'2026-01-01',5000)""")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    before = target.read_bytes()
+    with pytest.raises(ValueError, match="автомобил"):
+        restore_database(target, source)
+    assert target.read_bytes() == before
+
+
+def test_locked_restore_does_not_replace_data(tmp_path, monkeypatch):
+    import app.database.connection as storage
+
+    path = tmp_path / "source.sqlite3"
+    initialize_database(path)
+    copy = backup_database(path)
+    monkeypatch.setattr(storage, "BACKUP_LOCK_TIMEOUT", 0.1)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("INSERT INTO vehicles(plate) VALUES ('тест')")
+        db.commit()
+        before = path.read_bytes()
+        db.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="занята"):
+            restore_database(path, copy)
+    assert path.read_bytes() == before
+    assert restore_database(path, copy).is_file()

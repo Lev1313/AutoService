@@ -145,6 +145,8 @@ class AppointmentDialog(SafeDialog):
         }
 
     def save(self):
+        if self.result() == QDialog.DialogCode.Accepted:
+            return
         values = self.state()
         try:
             if values["vehicle_id"] is None and not values["contact_text"]:

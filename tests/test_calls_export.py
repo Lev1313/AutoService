@@ -162,6 +162,7 @@ def test_export_failure_and_omitted_originals(data, tmp_path, monkeypatch):
     assert not (target / "pdf").exists() and not (target / "originals").exists()
     data = json.loads((target / "data.json").read_text(encoding="utf-8"))
     assert data["import_sources"][0]["file"] is None
+    assert "Вымышленный импорт" in data["import_sources"][0]["decoded_text"]
 
 
 def test_excel_control_characters_unicode_limits_and_row_pagination(tmp_path, monkeypatch):

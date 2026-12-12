@@ -50,6 +50,7 @@ from app.services.records import amount_text
 from app.services.service_sheet_pdf import sheet_signature
 from app.ui.sheet_editor import SheetEditor
 from app.ui.spelling import SpellField, TitleDelegate
+from app.ui.theme import ScrollableForm, resize_for_screen, scrollable
 from app.ui.vehicles import ERRORS, SafeDialog, plain_label, primary_button, vehicle_label
 
 ITEM_FIELDS = ("title", "quantity", "price")
@@ -151,8 +152,8 @@ class DocumentDialog(SafeDialog):
         self.content = None
         vehicle = self.records.vehicle(self.source_repair()["vehicle_id"])
         self.setWindowTitle(f"Документ / Печать · {vehicle_label(vehicle) or 'Автомобиль'}")
-        self.resize(1180, 790)
-        self.setMinimumSize(850, 580)
+        self.setMinimumSize(850, 500)
+        resize_for_screen(self, 1180, 790)
         layout = QVBoxLayout(self)
         self.document_status = plain_label("")
         self.document_status.setWordWrap(False)
@@ -171,7 +172,7 @@ class DocumentDialog(SafeDialog):
         history_row.addWidget(self.new_button)
         layout.addLayout(history_row)
         split = QSplitter(Qt.Orientation.Horizontal)
-        editor = QWidget()
+        editor = ScrollableForm()
         left = QVBoxLayout(editor)
         left.setContentsMargins(0, 0, 8, 0)
         self.kind = QComboBox()
@@ -248,7 +249,7 @@ class DocumentDialog(SafeDialog):
         left.addWidget(self.items_panel, 2)
         self.total = plain_label("")
         left.addWidget(self.total)
-        split.addWidget(editor)
+        split.addWidget(scrollable(editor))
         self.pdf = QPdfDocument(self)
         self.buffer = None
         self.view = QPdfView()

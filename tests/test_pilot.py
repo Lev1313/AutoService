@@ -78,6 +78,7 @@ def test_pilot_keyboard_help_and_selection_survive_navigation(application, tmp_p
         guide = captured["guide"]
         assert "Добавить автомобиль" in guide
         assert "Завершить ремонт" in guide
+        assert "data.json" in guide and "всех клиентов" in guide
         assert "демонстрац" not in guide.casefold()
         assert Path(window.db_path).read_bytes() == before
         assert len(Records(window.db_path).vehicles()) == 2

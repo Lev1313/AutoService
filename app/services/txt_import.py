@@ -269,7 +269,8 @@ class TxtImport:
                     json.dumps(report, ensure_ascii=False),
                 ),
             )
-        return report
+        # Продолжение того же просмотра использует уже созданную машину группы.
+        return report | {"created_vehicles": new_vehicles}
 
     def history(self):
         with connect(self.path) as connection:

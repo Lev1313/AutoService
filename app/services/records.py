@@ -35,8 +35,43 @@ def search_key(value: str) -> str:
     return "".join(character for character in value.casefold() if character.isalnum())
 
 
+PLATE_LETTERS = str.maketrans("авекмнорстух", "abekmhopctyx")
+
+
 def identity_key(value: str) -> str:
-    return search_key(value).translate(str.maketrans("авекмнорстух", "abekmhopctyx"))
+    return search_key(value).translate(PLATE_LETTERS)
+
+
+def phone_key(value: str) -> str:
+    key = search_key(value)
+    if len(key) == 11 and key.isdigit() and key.startswith("8"):
+        return "7" + key[1:]
+    return key
+
+
+def filter_rows(rows, query, fields):
+    words = [search_key(word) for word in query.split()]
+    if not words:
+        return [dict(row) for row in rows]
+    terms = [(word, word.translate(PLATE_LETTERS), phone_key(word)) for word in words]
+    full_phone = phone_key(query)
+    by_phone = "phone" in fields and len(full_phone) == 11 and full_phone.isdigit()
+    result = []
+    for row in rows:
+        phone = phone_key(row["phone"] or "") if "phone" in fields else ""
+        if by_phone and phone == full_phone:
+            result.append(dict(row))
+            continue
+        keys = [search_key(row[field] or "") for field in fields]
+        identifiers = [identity_key(row[key]) for key in ("plate", "vin") if key in fields]
+        if all(
+            any(word in key for key in keys)
+            or any(identifier in key for key in identifiers)
+            or (len(number) == 11 and number == phone)
+            for word, identifier, number in terms
+        ):
+            result.append(dict(row))
+    return result
 
 
 class RepairFieldConflict(ValueError):
@@ -123,27 +158,21 @@ class Records:
     def find_contacts(self, query=""):
         with connect(self.path) as connection:
             rows = connection.execute(
-                """SELECT c.*, (SELECT COUNT(*) FROM vehicles v
-                WHERE v.contact_id=c.id AND v.archived=0) AS vehicle_count
-                FROM contacts c ORDER BY c.name COLLATE NOCASE, c.id"""
+                """SELECT c.*, COALESCE(v.total, 0) AS vehicle_count FROM contacts c
+                LEFT JOIN (SELECT contact_id, COUNT(*) AS total FROM vehicles
+                           WHERE archived=0 GROUP BY contact_id) v ON v.contact_id=c.id
+                ORDER BY c.name COLLATE NOCASE, c.id"""
             ).fetchall()
-        return [
-            dict(row)
-            for row in rows
-            if all(
-                any(search_key(word) in search_key(row[field] or "") for field in ("name", "phone"))
-                for word in query.split()
-            )
-        ]
+        return filter_rows(rows, query, ("name", "phone"))
 
     def contact_duplicates(self, name, phone, exclude_id=None):
-        name, phone = search_key(name), search_key(phone)
+        name, phone = search_key(name), phone_key(phone)
         return [
             row
             for row in self.contacts()
             if row["id"] != exclude_id
             and (
-                (phone and search_key(row["phone"]) == phone)
+                (phone and phone_key(row["phone"]) == phone)
                 or (not phone and name and not row["phone"] and search_key(row["name"]) == name)
             )
         ]
@@ -153,7 +182,11 @@ class Records:
         if not name and not phone:
             raise ValueError("Укажите имя или телефон клиента.")
         if len(name) > 200 or len(phone) > 200:
-            raise ValueError("Имя и телефон: не более 200 символов в каждом поле.")
+            previous = self.contact(contact_id) if contact_id is not None else {}
+            if (len(name) > 200 and name != previous.get("name")) or (
+                len(phone) > 200 and phone != previous.get("phone")
+            ):
+                raise ValueError("Имя и телефон: не более 200 символов в каждом поле.")
         with connect(self.path) as connection:
             if contact_id is None:
                 return connection.execute(
@@ -224,14 +257,7 @@ class Records:
                 (int(archived), int(current_repairs_only)),
             ).fetchall()
         fields = ("make", "model", "plate", "vin", "contact_name", "phone")
-        return [
-            dict(row)
-            for row in rows
-            if all(
-                any(search_key(word) in search_key(row[field] or "") for field in fields)
-                for word in query.split()
-            )
-        ]
+        return filter_rows(rows, query, fields)
 
     def vehicle(self, vehicle_id: int):
         with connect(self.path) as connection:
@@ -267,8 +293,6 @@ class Records:
             type(year) is not int or not 1886 <= year <= date.today().year + 1
         ):
             raise ValueError("Проверьте год выпуска.")
-        name = str(values.get("contact_name", "")).strip()
-        phone = str(values.get("phone", "")).strip()
         with connect(self.path) as connection:
             previous = None
             if vehicle_id is not None:
@@ -278,15 +302,18 @@ class Records:
                 if previous is None:
                     raise ValueError("Автомобиль не найден.")
             contact_id = values.get("contact_id")
+            contact = {"name": "", "phone": ""}
             if contact_id is not None:
                 contact = connection.execute(
                     "SELECT * FROM contacts WHERE id = ?", (contact_id,)
                 ).fetchone()
                 if contact is None:
                     raise ValueError("Контакт не найден.")
-                if (contact["name"], contact["phone"]) != (name, phone):
-                    # Контакты других машин при редактировании одной не меняются.
-                    contact_id = None
+            name = str(values.get("contact_name", contact["name"]) or "").strip()
+            phone = str(values.get("phone", contact["phone"]) or "").strip()
+            if (contact["name"], contact["phone"]) != (name, phone):
+                # Контакты других машин при редактировании одной не меняются.
+                contact_id = None
             if not name and not phone:
                 contact_id = None
             elif contact_id is None:
@@ -332,13 +359,8 @@ class Records:
                 WHERE r.deleted_at IS NULL AND r.state_known = 1 AND r.completed = 0
                 ORDER BY r.visit_date DESC, r.id DESC"""
             ).fetchall()
-        words = [search_key(word) for word in query.split()]
         fields = ("make", "model", "plate", "vin", "description")
-        return [
-            dict(row)
-            for row in rows
-            if all(any(word in search_key(row[field] or "") for field in fields) for word in words)
-        ]
+        return filter_rows(rows, query, fields)
 
     def latest_mileage(self, vehicle_id: int, on_date=None, exclude_repair=None):
         with connect(self.path) as connection:

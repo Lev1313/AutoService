@@ -23,6 +23,7 @@ from app.ui.vehicles import (
     open_vehicle_editor,
     plain_label,
     primary_button,
+    set_stored_text,
     vehicle_label,
 )
 from app.ui.work_windows import work_windows
@@ -40,15 +41,14 @@ class CustomerDialog(SafeDialog):
         self.name = QLineEdit()
         self.phone = QLineEdit()
         for title, field in (("Имя", self.name), ("Телефон", self.phone)):
-            field.setMaxLength(200)
             field.setAccessibleName(title)
             form.addRow(title, field)
         layout.addLayout(form)
         layout.addWidget(plain_label("Достаточно имени или телефона."))
         if contact_id is not None:
             contact = records.contact(contact_id)
-            self.name.setText(contact["name"])
-            self.phone.setText(contact["phone"])
+            set_stored_text(self.name, contact["name"])
+            set_stored_text(self.phone, contact["phone"])
             cars = records.contact_vehicles(contact_id)
             layout.addWidget(
                 plain_label(

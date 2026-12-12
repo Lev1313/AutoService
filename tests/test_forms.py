@@ -1,11 +1,15 @@
 import pytest
 from PySide6.QtCore import QDate, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QMessageBox
+from PySide6.QtWidgets import QDialog, QMessageBox, QPushButton
 
 from app.bootstrap import create_window
 from app.database.connection import initialize_database
+from app.services.maintenance import Maintenance
 from app.services.records import Records
+from app.ui.appointments import AppointmentDialog
+from app.ui.customers import CustomerDialog
+from app.ui.maintenance import CallResultDialog, PlanDialog
 from app.ui.vehicles import RepairDialog, VehicleCard, VehicleDialog
 
 
@@ -20,6 +24,98 @@ def close_clean(dialog):
     if hasattr(dialog, "original"):
         dialog.original = dialog.state()
     dialog.reject()
+
+
+def test_long_imported_fields_survive_unrelated_edits(application, records, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    long_text = "Тест" * 60 + " конец"
+    car = records.save_vehicle({"model": long_text, "contact_name": long_text})
+    contact = records.vehicle(car)["contact_id"]
+    vehicle = VehicleDialog(records, car)
+    vehicle.notes.setPlainText("Правка только описания")
+    vehicle.save_button.click()
+    persisted = Records(records.path).vehicle(car)
+    assert persisted["model"] == persisted["contact_name"] == long_text
+    assert persisted["contact_id"] == contact
+    assert persisted["notes"] == "Правка только описания"
+    client = CustomerDialog(records, contact)
+    client.phone.setText("000")
+    client.save_button.click()
+    assert records.vehicle(car)["contact_name"] == long_text
+    assert records.vehicle(car)["phone"] == "000"
+    assert len(records.contacts()) == 1 and not warnings
+
+
+def test_overlong_year_is_not_cut_to_valid_value(application, records, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    vehicle = VehicleDialog(records)
+    vehicle.fields["make"].setText("Марка")
+    vehicle.fields["year"].setText("20259")
+    vehicle.save_button.click()
+    assert warnings and records.vehicles() == []
+    close_clean(vehicle)
+
+
+def test_invalid_repair_then_repeated_save_preserves_long_text(application, records, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    car = records.save_vehicle({"plate": "Тест", "notes": "Текст\n" * 200})
+    card = VehicleCard(records, car)
+    card.show()
+    application.processEvents()
+    assert card.summary_area.verticalScrollBar().maximum() > 0
+    assert card.add_repair_button.isVisible()
+    card.close()
+    editor = RepairDialog(records, car)
+    editor.show()
+    text = "Осмотр №1 <узел> & проверка.\n" * 1500 + "Конец"
+    editor.description.setPlainText(text)
+    for km, amount in (("-1", ""), ("100000001", ""), ("123", "1000000000"), ("1", "-0,01")):
+        editor.mileage.setText(km)
+        editor.amount.setText(amount)
+        editor.save_button.click()
+        assert records.repairs(car) == [] and editor.isVisible()
+    assert len(warnings) == 4
+    editor.mileage.setText("100000000")
+    editor.amount.setText("999999999,99")
+    for _ in range(4):
+        editor.save_button.click()
+    (repair,) = Records(records.path).repairs(car)
+    assert repair["description"] == text
+    assert repair["km"] == 100_000_000 and repair["amount_kopecks"] == 99_999_999_999
+
+
+@pytest.mark.parametrize("kind", ["appointment", "plan", "call"])
+def test_repeated_save_signals_produce_one_row(application, records, monkeypatch, kind):
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    car = records.save_vehicle({"model": "Демо"})
+    service = Maintenance(records.path)
+    day = QDate.currentDate()
+    if kind == "appointment":
+        dialog = AppointmentDialog(records, day, None, vehicle_id=car)
+        button = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Сохранить")
+    elif kind == "plan":
+        dialog = PlanDialog(service, car)
+        dialog.fields["months"].setText("1")
+        dialog.fields["title"].setText("Учебный план")
+        button = dialog.save_button
+    else:
+        service.save_plan(car, {"title": "Проверка", "months": 1})
+        task = service.tasks()[0]
+        dialog = CallResultDialog(service, task)
+        button = dialog.save_button
+    dialog.show()
+    for _ in range(4):
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    if kind == "appointment":
+        assert len(dialog.service.for_day(day.toPython())) == 1
+    elif kind == "plan":
+        assert len(service.plans()) == 1
+    else:
+        assert len(service.attempts(task["id"])) == 1
 
 
 def test_vehicle_and_repair_forms_persist_through_actual_buttons(application, records):
